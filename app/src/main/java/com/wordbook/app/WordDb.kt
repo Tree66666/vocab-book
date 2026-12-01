@@ -15,7 +15,8 @@ class WordDb(context: Context) : SQLiteOpenHelper(context, "wordbook.db", null, 
         // v4：新增 verified 列（有道释义核实标记，一键复核只扫未核实词）
         // v5：新增 recog_feedback（smart 候选采纳/丢弃反馈）与 smart_strategy（AI 自维护策略卡）
         // v6：新增 prompt_presets（选词提示词预设）与 word_links（派生/易混/搭配关联词拓展池）
-        internal const val DB_VERSION = 6
+        // v7：按 reps>=MASTERED_REPS 校准历史数据（旧归档线是 interval>=21，会留下一批「连对了 4 次却仍在陌生池」的词）
+        internal const val DB_VERSION = 7
 
         /** 连续答对多少次算「已掌握」（进入熟词巩固）。第 4 次对应间隔 14 天，录入后约第 11 天可达 */
         const val MASTERED_REPS = 4
@@ -193,6 +194,18 @@ class WordDb(context: Context) : SQLiteOpenHelper(context, "wordbook.db", null, 
             }
             if (cnt == 0) seedBuiltinPresets(db)
         }
+        if (oldVersion < 7) {
+            // v6 → v7：校准历史数据。v1.0.37 及以前的归档线是「间隔 >= 21 天」，而连对 4 次的间隔只有 14 天，
+            // 于是这批词一直卡在陌生池里：词卡显示「连对 4/4」却仍被当成到期词拉出来复习（用户实际遇到的情况）。
+            // 这里把真正连对满 MASTERED_REPS 次的陌生词一次性归档。
+            // interval_days >= 7 用来排除「从熟词巩固降回活跃池」的词——那条路径会把 interval 置 0，
+            // 若一并拉回熟词区，用户会觉得自己手动降回的词被偷偷改了回去。
+            val now = System.currentTimeMillis()
+            db.execSQL(
+                "UPDATE words SET mastery='已掌握', interval_days=21.0, due_at=$now " +
+                    "WHERE mastery='陌生' AND repetitions >= $MASTERED_REPS AND interval_days >= 7"
+            )
+        }
     }
 
     // ================= 生词 CRUD =================
@@ -297,7 +310,13 @@ class WordDb(context: Context) : SQLiteOpenHelper(context, "wordbook.db", null, 
             put("mastery", mastery)
             // 人工标记掌握时重置复习曲线
             if (mastery == "已掌握") { put("interval_days", 21.0); put("due_at", System.currentTimeMillis()) }
-            if (mastery == "陌生") { put("interval_days", 0.0); put("due_at", System.currentTimeMillis()) }
+            if (mastery == "陌生") {
+                put("interval_days", 0.0)
+                put("due_at", System.currentTimeMillis())
+                // 降回活跃池 = 重新开始学：连对计数必须清零，
+                // 否则「熟词巩固里点不熟」的词还留着 4/5 次的记录，下次答对一次就又归档，等于跳过了 4 连对
+                put("repetitions", 0)
+            }
         }
         writableDatabase.update("words", cv, "id=?", arrayOf(id.toString()))
     }
