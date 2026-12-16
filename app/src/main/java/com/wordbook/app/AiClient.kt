@@ -18,7 +18,8 @@ import java.net.URL
  */
 class AiClient(
     private val provider: () -> String,
-    private val apiKey: () -> String
+    private val apiKey: () -> String,
+    private val log: (String) -> Unit = {}
 ) {
 
     /** 最近一次请求的 token 消耗（usage），供 JS 桥透传给前端统计 */
@@ -48,6 +49,8 @@ class AiClient(
         // ===== 超时 =====
         private const val CONNECT_TIMEOUT_MS = 30000
         private const val READ_TIMEOUT_MS = 120000
+        /** 识别要读整页卷子再选词，2026-12 实测单张常见 60~120 秒：120 秒会在成功返回前把请求掐断，放宽到 180 秒 */
+        private const val READ_TIMEOUT_RECOGNIZE_MS = 180000
         private const val READ_TIMEOUT_TEST_MS = 60000
 
         /** 最多尝试次数（含首次） */
@@ -100,40 +103,51 @@ class AiClient(
 {"difficulty":"...","prefer":[{"rule":"...","examples":["..."]}],"avoid":[{"rule":"...","examples":["..."]}],"count":{"min":8,"max":16},"notes":"..."}
 """
 
-        /** 瞬时故障判定：限流 / 5xx / 空响应 / 截断 / 超时。四处调用共用同一份标准。 */
+        /** 服务端瞬时故障判定：限流 / 5xx / 空响应 / 截断 / 模型输出格式坏了。 */
         private fun isRetriable(e: Exception): Boolean {
             val msg = e.message ?: ""
             return msg.contains("429") || msg.contains("限流") ||
                 msg.contains("暂时不可用") ||
                 msg.contains("空响应") || msg.contains("截断") || msg.contains("未返回") ||
+                msg.contains("格式异常") ||
                 msg.contains(" 500 ") || msg.contains(" 502 ") || msg.contains(" 503 ") ||
-                msg.contains("timeout") || msg.contains("超时")
+                msg.contains("timeout")
         }
+
+        /** 本地网络瞬断（切 Wi-Fi / 移动网络、DNS 抖动）：这些错误来得快，退避 1~3 秒自动重试一次很划算。
+         *  注意 SocketTimeoutException 不在此列——读超时已经等满预算，再叠一轮只会让用户等更久。 */
+        private fun isTransientNetwork(e: Exception): Boolean =
+            e is java.net.UnknownHostException || e is java.net.SocketException ||
+                e is java.net.ConnectException || e is javax.net.ssl.SSLException
 
         /** 网络类异常转成用户看得懂的中文；其它异常原样返回。 */
         private fun friendly(e: Exception): Exception = when (e) {
             is java.net.UnknownHostException -> Exception("网络异常：无法解析服务器地址，请检查网络后重试")
-            is java.net.SocketTimeoutException -> Exception("网络超时，请检查网络后重试")
+            is java.net.SocketTimeoutException -> Exception("AI 响应超时（服务繁忙或网络较慢），点「重试」再试一次")
             is java.net.ConnectException -> Exception("网络连接被中断，请检查网络后重试")
+            is java.net.SocketException -> Exception("网络连接中断（可能切换了网络），请重试")
+            is javax.net.ssl.SSLException -> Exception("安全连接中断，请检查网络或代理后重试")
             else -> e
         }
+    }
 
-        /** 统一重试：网络类异常立即转友好提示；瞬时故障指数退避重试，最多 [MAX_ATTEMPTS] 次。 */
-        private fun <T> withRetry(block: () -> T): T {
-            var attempt = 0
-            while (true) {
-                attempt++
-                try {
-                    return block()
-                } catch (e: Exception) {
-                    val f = friendly(e)
-                    if (f !== e) throw f
-                    if (attempt < MAX_ATTEMPTS && isRetriable(e)) {
-                        Thread.sleep(2000L * attempt)
-                        continue
-                    }
-                    throw e
+    /** 统一重试：本地网络瞬断与服务端瞬时故障按 1.5s / 3s 退避自动重试（最多 [MAX_ATTEMPTS] 次）；
+     *  读超时不自动重试（已等满预算），最后统一转成中文提示。 */
+    private fun <T> withRetry(block: () -> T): T {
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                return block()
+            } catch (e: Exception) {
+                val retriable = e !is java.net.SocketTimeoutException && (isTransientNetwork(e) || isRetriable(e))
+                if (attempt < MAX_ATTEMPTS && retriable) {
+                    val waitMs = 1500L * attempt
+                    log("第 $attempt 次失败（${(e.message ?: e.javaClass.simpleName).take(60)}），${waitMs / 1000.0} 秒后自动重试")
+                    Thread.sleep(waitMs)
+                    continue
                 }
+                throw friendly(e)
             }
         }
     }
@@ -296,7 +310,7 @@ class AiClient(
         }
         val start = s.indexOf('{'); val end = s.lastIndexOf('}')
         if (start >= 0 && end > start) s = s.substring(start, end + 1)
-        return JSONObject(s)
+        return try { JSONObject(s) } catch (e: Exception) { throw Exception("AI 返回的策略卡格式异常，请重试") }
     }
 
     private fun validateCard(card: JSONObject) {
@@ -360,18 +374,21 @@ class AiClient(
         val start = s.indexOf('{')
         val end = s.lastIndexOf('}')
         if (start >= 0 && end > start) s = s.substring(start, end + 1)
-        val obj = JSONObject(s)
+        val obj = try { JSONObject(s) } catch (e: Exception) { throw Exception("模型返回格式异常（关联词），已自动重试") }
         return obj.optJSONArray("links") ?: JSONArray()
     }
 
+    /** 识别结果：partial=true 表示模型输出的 JSON 有损坏、只捞回了其中完整的词条 */
+    class RecognizeResult(val words: JSONArray, val partial: Boolean)
+
     /** 识别照片生词（唯一智能选词链路）。dataUrl 形如 data:image/jpeg;base64,xxxx。
      *  presetText/customText 为分层注入的预设侧重与本次手写补充；strategy 为本地策略卡。
-     *  服务端空响应/限流/5xx 时指数退避自动重试（最多 3 次），消化偶发链路波动。 */
+     *  服务端空响应/限流/5xx/截断/网络瞬断时自动重试（最多 3 次），消化偶发链路波动。 */
     @Throws(Exception::class)
-    fun recognize(dataUrl: String, strategy: JSONObject? = null, presetText: String = "", customText: String = ""): JSONArray =
+    fun recognize(dataUrl: String, strategy: JSONObject? = null, presetText: String = "", customText: String = ""): RecognizeResult =
         withRetry { doRecognize(dataUrl, strategy, presetText, customText) }
 
-    private fun doRecognize(dataUrl: String, strategy: JSONObject?, presetText: String, customText: String): JSONArray {
+    private fun doRecognize(dataUrl: String, strategy: JSONObject?, presetText: String, customText: String): RecognizeResult {
         val prefix = dataUrl.substringBefore(',').takeIf { it.startsWith("data:") } ?: "data:image/jpeg"
         val base64 = dataUrl.substringAfter(',')
         val body = JSONObject().apply {
@@ -394,7 +411,7 @@ class AiClient(
             put("temperature", 0.3)
             put("max_tokens", MAX_TOKENS_RECOGNIZE)
         }
-        return extractWords(messageContent(postJson(body), "识别内容"))
+        return parseWords(messageContent(postJson(body, READ_TIMEOUT_RECOGNIZE_MS), "识别内容"))
     }
 
     /** 最小请求测试连接：验证 Key / 网络 / 模型可用。返回 true 表示可用。 */
@@ -413,13 +430,13 @@ class AiClient(
         }
         // 200 + 有效响应即视为连接成功（Key / 网络 / 模型名都正确）；
         // 不要求 content 非空——deepseek 为推理模型，小 token 下 content 可能为空，但与连接无关
-        val json = postJson(body, READ_TIMEOUT_TEST_MS)
+        val json = try { postJson(body, READ_TIMEOUT_TEST_MS) } catch (e: Exception) { throw friendly(e) }
         if (json.getJSONArray("choices").length() == 0) throw Exception("响应缺少 choices，请检查模型名是否可用")
         return true
     }
 
-    /** 兼容模型返回的纯 JSON 或带 markdown 围栏的文本 */
-    private fun extractWords(content: String): JSONArray {
+    /** 解析模型返回：优先整段 JSON；整段坏了（如末尾漏了半个引号）就把还完整的词条捞回来，一条都捞不到才按「格式异常」抛错交给重试 */
+    private fun parseWords(content: String): RecognizeResult {
         var s = content.trim()
         if (s.startsWith("```")) {
             s = s.replace(Regex("^```[a-zA-Z]*\\s*"), "").replace(Regex("\\s*```$"), "")
@@ -427,7 +444,48 @@ class AiClient(
         val start = s.indexOf('{')
         val end = s.lastIndexOf('}')
         if (start >= 0 && end > start) s = s.substring(start, end + 1)
-        val obj = JSONObject(s)
-        return obj.optJSONArray("words") ?: JSONArray()
+        try {
+            val obj = JSONObject(s)
+            return RecognizeResult(obj.optJSONArray("words") ?: JSONArray(), false)
+        } catch (e: Exception) {
+            val salvaged = salvageWordObjects(s)
+            if (salvaged.length() > 0) return RecognizeResult(salvaged, true)
+            throw Exception("模型返回格式异常（JSON 不完整），已自动重试")
+        }
+    }
+
+    /** 扫出文本里括号配平、引号闭合的完整对象，丢掉坏掉的那一截；非 JSON 或缺 word 的片段直接跳过 */
+    private fun salvageWordObjects(s: String): JSONArray {
+        val out = JSONArray()
+        var i = 0
+        while (i < s.length) {
+            val start = s.indexOf('{', i)
+            if (start < 0) break
+            var depth = 0
+            var inStr = false
+            var esc = false
+            var end = -1
+            var j = start
+            while (j < s.length) {
+                val c = s[j]
+                if (inStr) {
+                    if (esc) esc = false
+                    else if (c == '\\') esc = true
+                    else if (c == '"') inStr = false
+                } else if (c == '"') inStr = true
+                else if (c == '{') depth++
+                else if (c == '}') {
+                    depth--
+                    if (depth == 0) { end = j; break }
+                }
+                j++
+            }
+            if (end > start) {
+                val o = try { JSONObject(s.substring(start, end + 1)) } catch (e: Exception) { null }
+                if (o != null && o.optString("word").isNotBlank()) { out.put(o); i = end + 1; continue }
+            }
+            i = start + 1
+        }
+        return out
     }
 }

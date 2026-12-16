@@ -100,7 +100,8 @@ class MainActivity : AppCompatActivity() {
             apiKey = {
                 val p = prefs.getString("provider", "opencode") ?: "opencode"
                 SecretStore.decrypt(prefs.getString("api_key_" + p, "") ?: "")
-            }
+            },
+            log = { msg -> logStore.log("AI", msg) }
         )
         logStore.log("启动", "App 启动，SDK=${Build.VERSION.SDK_INT}，DB v${WordDb.DB_VERSION}，词库 ${wordFreq.size} 词")
         initTts()
@@ -341,20 +342,27 @@ class MainActivity : AppCompatActivity() {
          *  完成后通过 window.__aiResult(callbackId, json) 回调前端。 */
         @JavascriptInterface
         fun recognize(dataUrl: String, presetText: String, customText: String, callbackId: String) {
-            logStore.log("识别", "开始智能选词识别")
+            val t0 = System.currentTimeMillis()
+            val kb = Math.max(1, dataUrl.length * 3 / 4 / 1024)
+            val pName = if ((prefs.getString("provider", "opencode") ?: "opencode") == "deepseek") "DeepSeek" else "OpenCode"
+            logStore.log("识别", "开始智能选词识别（$pName · 图约 ${kb}KB）")
             Thread {
                 var payload: String
                 try {
                     val strategy = db.getActiveStrategy()
-                    val words = ai.recognize(dataUrl, strategy, presetText, customText)
+                    val res = ai.recognize(dataUrl, strategy, presetText, customText)
+                    val words = res.words
                     val ok = JSONObject().put("ok", true).put("words", words)
+                    if (res.partial) ok.put("partial", true)
                     ai.lastUsage()?.let { ok.put("usage", it) }
                     recordAiUsage()
                     payload = ok.toString()
-                    logStore.log("识别", "成功，识别到 ${words.length()} 个词")
+                    val sec = (System.currentTimeMillis() - t0) / 1000
+                    logStore.log("识别", "成功，识别到 ${words.length()} 个词" + (if (res.partial) "（模型输出不完整）" else "") + "，耗时 ${sec} 秒")
                 } catch (e: Exception) {
                     payload = JSONObject().put("ok", false).put("error", e.message ?: "识别失败").toString()
-                    logStore.error("识别", "失败：${e.message}")
+                    val sec = (System.currentTimeMillis() - t0) / 1000
+                    logStore.error("识别", "失败（耗时 ${sec} 秒）：${e.message}")
                 }
                 runOnUiThread {
                     val js = "window.__aiResult && window.__aiResult(" + jsStr(callbackId) + "," + jsStr(payload) + ")"
