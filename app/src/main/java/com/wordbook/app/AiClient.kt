@@ -49,8 +49,8 @@ class AiClient(
         // ===== 超时 =====
         private const val CONNECT_TIMEOUT_MS = 30000
         private const val READ_TIMEOUT_MS = 120000
-        /** 识别要读整页卷子再选词，2026-12 实测单张常见 60~120 秒：120 秒会在成功返回前把请求掐断，放宽到 180 秒 */
-        private const val READ_TIMEOUT_RECOGNIZE_MS = 180000
+        /** 识别要读整页卷子再选词，2026-12 实测单张常见 60~120 秒，高峰时段更久：先放宽到 180 秒仍不够，再放宽到 300 秒 */
+        private const val READ_TIMEOUT_RECOGNIZE_MS = 300000
         private const val READ_TIMEOUT_TEST_MS = 60000
 
         /** 最多尝试次数（含首次） */
