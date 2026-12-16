@@ -504,6 +504,8 @@ input,textarea{-webkit-user-select:text;user-select:text;}
     <button class="btn btn-primary btn-block" id="recogRetryBtn" style="display:none;" onclick="retryFails()">🔄 重试失败项</button>
     <div style="height:8px;"></div>
     <button class="btn btn-outline btn-block" id="recogSkipBtn" style="display:none;" onclick="skipFails()">忽略失败图片</button>
+    <div style="height:8px;"></div>
+    <button class="btn btn-outline btn-block" id="recogStopBtn" style="display:none;" onclick="stopRecognize()">⏹ 停止本轮识别</button>
   </div>
 
   <div class="card" id="resultCard" style="display:none;">
@@ -672,7 +674,7 @@ input,textarea{-webkit-user-select:text;user-select:text;}
     <div class="about-body" style="font-size:13px;line-height:1.7;color:var(--text);">
       <p><b>1. 这是什么</b><br>拍下整篇英语阅读理解，AI 通读全文智能挑出值得背的生词，纸面圈画 / 划线作为参考信号；一键生成带音标、释义、原文例句的生词卡片，按遗忘曲线安排复习，助你高效背单词。</p>
       <p><b>2. 首次使用：配置 API</b><br>「我的 → API 设置」选择渠道（OpenCode Go 或 DeepSeek 官方 API），粘贴你的 API Key，点「保存设置」再点「测试连接」确认可用。Key 只存在本机。</p>
-      <p><b>3. 拍照识别</b><br>「上传」页拍照或从相册选图（可多选、自动压缩，默认并发 3 张识别、按上传次序归并；AI 响应慢时单张最长等待 5 分钟，切网断开的请求会自动重试）。可选用选词侧重预设（多收录 / 圈画优先 / 精挑少收），也可手写本次补充说明。AI 会区分真正影响理解的生词与做题过程勾画，并标注正常 / 过于基础 / 冷僻生僻供你审阅；每张图独立进度，失败可单独重试。识别还会参考你过去的采纳 / 丢弃反馈，自动维护一份选词策略卡（见「我的」页），越用越贴合你的真实水平。</p>
+      <p><b>3. 拍照识别</b><br>「上传」页拍照或从相册选图（可多选、自动压缩，默认并发 3 张识别、按上传次序归并；AI 响应慢时单张最长等待 5 分钟，切网断开的请求会自动重试）。可选用选词侧重预设（多收录 / 圈画优先 / 精挑少收），也可手写本次补充说明。AI 会区分真正影响理解的生词与做题过程勾画，并标注正常 / 过于基础 / 冷僻生僻供你审阅；每张图独立进度并显示用时（含本轮总用时），失败可单独重试；多张图里出现同一个词只保留一条并标注还出现在哪张图；识别中可随时点「停止本轮识别」，已成功的词会保留。识别还会参考你过去的采纳 / 丢弃反馈，自动维护一份选词策略卡（见「我的」页），越用越贴合你的真实水平。</p>
       <p><b>4. 生词管理</b><br>识别结果可逐词编辑 / 删除，也可勾选批量删除，确认后存入生词本。生词本支持搜索、按掌握度筛选、按考研词频排序，支持有道查词与一键复核释义，也可手动输入单词（有道自动补全）。「拓展池」补充派生 / 易混 / 搭配关联词，人工确认后收录；还没有关联词的词可一键批量补齐。</p>
       <p><b>5. 复习</b><br>「复习」页按艾宾浩斯遗忘曲线（SM-2）调度到期单词，闪卡模式为主、三阶段自测：先看单词凭记忆作答（记得→直接看释义；不记得→先看例句提示再答一次），揭示释义后自动发音验证；也可切到「测验」用选择题自测。按「记得 / 有印象 / 不记得」评分安排下次间隔（1→3→7→14→30 天，忘记的词当天重看），连续答对 4 次标记「已掌握」（词卡上会显示「连对 N/4」的进度，不记得会归零）；已掌握的词进入「熟词巩固」，随机循环复习，有空过一眼即可，不熟可降回活跃池重新学（连对计数清零）。每组最多 30 个到期词，评一个就记一个，中途退出不丢进度。</p>
       <p><b>6. 数据与隐私</b><br>全部数据（生词、复习记录、设置）只存本机，无账号、无云端。识别图片会自动存到系统相册「生词错题本」目录。可在「我的 → 数据导出」导出 CSV / JSON / Anki / PDF 备份。</p>
@@ -1217,6 +1219,7 @@ function showRecogProgress(show){
 
 function renderRecogProgress(){
   showRecogProgress(true);
+  document.getElementById('recogStopBtn').style.display = recog.done ? 'none' : '';
   var done = 0;
   recog.items.forEach(function(it){ if(it.status==='ok'||it.status==='fail') done++; });
   var pct = recog.total ? Math.round(done/recog.total*100) : 0;
@@ -1229,11 +1232,15 @@ function renderRecogProgress(){
       var ws = it.startedAt ? Math.max(0, Math.round((Date.now()-it.startedAt)/1000)) : 0;
       badge = '<span id="recogWait_'+i+'" style="color:var(--accent);font-size:12px;font-weight:600;">⏳ 识别中 '+fmtWait(ws)+'</span>'; st = '识别中…';
     } else if(it.status==='ok'){
-      badge = '<span style="color:var(--ok);font-size:12px;font-weight:600;">✅ '+it.words+' 词'+(it.partial?' · ⚠️ 不完整':'')+(it.tokens?' · 🪙'+it.tokens:'')+'</span>';
+      badge = '<span style="display:flex;flex-direction:column;align-items:flex-end;gap:2px;flex:0 0 auto;">'+
+        '<span style="color:var(--ok);font-size:12px;font-weight:600;">✅ '+it.words+' 词'+(it.partial?' · ⚠️ 不完整':'')+(it.tokens?' · 🪙'+it.tokens:'')+'</span>'+
+        (it.elapsed ? '<span style="color:var(--sub);font-size:10.5px;">用时 '+fmtWait(it.elapsed)+'</span>' : '')+
+        '</span>';
       st = it.partial ? '识别成功；模型输出不完整，只取回了其中完整的词' : '识别成功';
     } else if(it.status==='fail'){
-      badge = '<span style="color:var(--err);font-size:12px;font-weight:600;">⚠️ 第'+(i+1)+'张失败</span>'+
-        '<button class="btn btn-sm btn-outline" style="margin-left:auto;flex:0 0 auto;" onclick="retryOne('+i+')">🔄 重试</button>'; st = it.err;
+      badge = '<span style="color:var(--err);font-size:12px;font-weight:600;flex:0 0 auto;">⚠️ 失败</span>'+
+        '<button class="btn btn-sm btn-outline" style="margin-left:auto;flex:0 0 auto;" onclick="retryOne('+i+')">🔄 重试</button>';
+      st = (it.elapsed ? '用时 '+fmtWait(it.elapsed)+' · ' : '') + it.err;
     } else {
       badge = '<span style="color:var(--sub);font-size:12px;">⏸ 等待</span>'; st = '等待中';
     }
@@ -1284,11 +1291,12 @@ function startRecognize(){
   var custom = (document.getElementById('customPrompt').value||'').trim();
   var customText = (custom && custom !== presetText) ? custom : '';
   recog = {
-    items: state.pending.map(function(p){ return {name:p.name, dataUrl:p.dataUrl, status:'wait', words:0, tokens:0, err:'', startedAt:0, partial:false}; }),
-    total: state.pending.length, ok:0, fail:0, done:false,
+    items: state.pending.map(function(p){ return {name:p.name, dataUrl:p.dataUrl, status:'wait', words:0, tokens:0, err:'', startedAt:0, elapsed:0, partial:false}; }),
+    total: state.pending.length, ok:0, fail:0, done:false, aborted:false,
+    startedAt: Date.now(), finishedAt: 0,
     presetText: presetText, customText: customText
   };
-  state.results = []; state.resultSource = '';
+  // 不清空已有结果：上一轮已识别但还没保存的词会保留，新一轮的结果按单词去重合并进来
   state.runCount = 0;
   state.fbSessionId = 's' + Date.now();
   state.fbQueue = [];
@@ -1308,16 +1316,41 @@ function pump(){
   if(!hasWait && state.runCount===0) finishRecognize();
 }
 
+/* 多张图里出现同一个词（相邻页 / 重拍 / 不同角度）时只留一张卡，记下「也出现在哪些图」，
+   避免同一轮里重复展示、全部存入时把 hit_count 多加好几次 */
+function mergeResults(words, imgName){
+  var byKey = {};
+  state.results.forEach(function(r){ byKey[(r.word||'').trim().toLowerCase()] = r; });
+  words.forEach(function(w){
+    var key = (w.word||'').trim().toLowerCase();
+    if(!key) return;
+    var ex = byKey[key];
+    if(ex){
+      if(!ex.alsoImgs) ex.alsoImgs = [];
+      if(ex.img !== imgName && ex.alsoImgs.indexOf(imgName) < 0) ex.alsoImgs.push(imgName);
+      return;
+    }
+    var row = {word:w.word||'', phonetic:w.phonetic||'', pos:w.pos||'', meaning:w.meaning||'', sentence:w.sentence||'', source:w.source||'', priority:w.priority||'', reason:w.reason||'', value:w.value||'正常', valueReason:w.valueReason||'', img:imgName, edited:false, checked:false, alsoImgs:[]};
+    state.results.push(row);
+    byKey[key] = row;
+  });
+}
+
 function launch(i){
   var it = recog.items[i];
+  var myRecog = recog;
   it.status = 'run';
   it.startedAt = Date.now();
+  it.elapsed = 0;
   state.runCount++;
   renderRecogProgress();
   ensureRecogTick();
   var cbId = 'cb' + Date.now() + '_' + i + '_' + Math.random().toString(36).slice(2,6);
   regCb(cbId, function(payload){
+    // 本轮已被用户停止，或已经开了新一轮：忽略在途请求迟到的结果，不能让它改到新状态
+    if(myRecog.aborted || recog !== myRecog) return;
     state.runCount--;
+    it.elapsed = it.startedAt ? Math.max(0, Math.round((Date.now() - it.startedAt) / 1000)) : 0;
     try{
       var p = JSON.parse(payload);
       if(p.ok){
@@ -1326,9 +1359,7 @@ function launch(i){
           it.status = 'ok'; it.words = words.length; recog.ok++;
           it.partial = !!p.partial;
           it.tokens = (p.usage && p.usage.total_tokens) ? p.usage.total_tokens : 0;
-          state.results = state.results.concat(words.map(function(w){
-            return {word:w.word||'', phonetic:w.phonetic||'', pos:w.pos||'', meaning:w.meaning||'', sentence:w.sentence||'', source:w.source||'', priority:w.priority||'', reason:w.reason||'', value:w.value||'正常', valueReason:w.valueReason||'', img:it.name, edited:false, checked:false};
-          }));
+          mergeResults(words, it.name);
           // 成功一张立即展示，可边识别边编辑/转入
           renderResults();
         } else {
@@ -1341,10 +1372,12 @@ function launch(i){
     renderRecogProgress();
     pump();
   });
-  try { WordBook.recognize(it.dataUrl, recog.presetText, recog.customText, cbId); }
+  try { WordBook.recognize(it.dataUrl, myRecog.presetText, myRecog.customText, cbId); }
   catch(e){
     delete cbReg[cbId];
+    if(myRecog.aborted || recog !== myRecog) return;
     state.runCount--;
+    it.elapsed = it.startedAt ? Math.max(0, Math.round((Date.now() - it.startedAt) / 1000)) : 0;
     onRecogFail(it, e.message || '调用识别失败');
     renderRecogProgress();
     pump();
@@ -1360,17 +1393,20 @@ function onRecogFail(it, err){
 
 function finishRecognize(){
   recog.done = true;
+  recog.finishedAt = Date.now();
   if(recogTick){ clearInterval(recogTick); recogTick = null; }
   document.getElementById('recognizeBtn').disabled = false;
   document.getElementById('recognizeBtn').textContent = '🔍 开始识别全部';
   renderRecogProgress();
+  var totalSec = recog.startedAt ? Math.max(0, Math.round((recog.finishedAt - recog.startedAt) / 1000)) : 0;
+  var tookTxt = totalSec ? '，用时 '+fmtWait(totalSec) : '';
   if(recog.fail){
     document.getElementById('recogRetryBtn').style.display = '';
     document.getElementById('recogRetryBtn').textContent = '🔄 重试失败项（'+recog.fail+' 张）';
     document.getElementById('recogSkipBtn').style.display = '';
-    document.getElementById('recogSummary').textContent = '· 完成：✅ '+recog.ok+' 张 · ⚠️ 失败 '+recog.fail+' 张，失败原因见下方列表';
+    document.getElementById('recogSummary').textContent = '· 完成：✅ '+recog.ok+' 张 · ⚠️ 失败 '+recog.fail+' 张'+tookTxt+'，失败原因见下方列表';
   } else {
-    document.getElementById('recogSummary').textContent = '· ✅ 全部识别成功，共 '+recog.ok+' 张';
+    document.getElementById('recogSummary').textContent = '· ✅ 全部识别成功，共 '+recog.ok+' 张'+tookTxt;
     setTimeout(function(){ showRecogProgress(false); }, 2500);
   }
   renderResults();
@@ -1398,6 +1434,7 @@ function retryFails(){
   });
   recog.fail = 0;
   recog.done = false;
+  recog.finishedAt = 0;
   document.getElementById('recogRetryBtn').style.display = 'none';
   document.getElementById('recogSkipBtn').style.display = 'none';
   renderRecogProgress();
@@ -1410,6 +1447,7 @@ function retryOne(i){
   if(!it || it.status !== 'fail') return;
   it.status = 'wait'; it.err = '';
   recog.done = false;
+  recog.finishedAt = 0;
   if(recog.fail > 0) recog.fail--;
   document.getElementById('recogRetryBtn').style.display = (recog.fail > 0) ? '' : 'none';
   if(recog.fail > 0) document.getElementById('recogRetryBtn').textContent = '🔄 重试失败项（'+recog.fail+' 张）';
@@ -1433,6 +1471,27 @@ function skipFails(){
   document.getElementById('recogSkipBtn').style.display = 'none';
   showRecogProgress(false);
   renderPending(); renderResults();
+}
+
+/* 停止本轮：在途请求没法从网络层强杀，但回来时会被回调开头的 aborted 守卫丢弃；
+   已经识别成功的词留在结果区（对应图片移出待识别），没来得及识别的图留在待识别里可以再点开始 */
+function stopRecognize(){
+  if(!recog || recog.done) return;
+  if(!confirm('停止本轮识别？已识别成功的词会保留在结果区，进行中的图片结果将被忽略；没来得及识别的图还在待识别里，可以稍后再点「开始识别全部」。')) return;
+  var okUrls = {};
+  recog.items.forEach(function(it){ if(it.status==='ok') okUrls[it.dataUrl] = true; });
+  state.pending = state.pending.filter(function(p){ return !okUrls[p.dataUrl]; });
+  recog.aborted = true;
+  recog.done = true;
+  if(recogTick){ clearInterval(recogTick); recogTick = null; }
+  state.runCount = 0;
+  recog.items.forEach(function(it){ if(it.status==='run' || it.status==='wait') it.status = 'skip'; });
+  document.getElementById('recognizeBtn').disabled = false;
+  document.getElementById('recognizeBtn').textContent = '🔍 开始识别全部';
+  showRecogProgress(false);
+  renderPending();
+  renderResults();
+  toast('已停止本轮识别，已成功的词保留在结果区');
 }
 
 /* 例句可点击：例句中的每个英文单词点一下，自动预填查词弹层并查有道释义 */
@@ -1504,6 +1563,7 @@ function renderResults(){
         var v = valMap[r.value] || ['val-normal', r.value||'正常'];
         var valTag = '<span class="val-tag '+v[0]+'">'+esc(v[1])+'</span>';
         var valReason = r.valueReason ? '<div class="muted" style="margin-top:4px;font-size:12px;">🧭 '+esc(r.valueReason)+'</div>' : '';
+        var alsoImgs = '<div class="muted" style="margin-top:4px;font-size:11.5px;">🔁 也出现在：'+esc((r.alsoImgs||[]).join('、'))+'</div>';
         var ck = '<label style="flex:0 0 auto;padding-top:3px;"><input type="checkbox" class="ck" '+(r.checked?'checked':'')+' onchange="toggleCheck('+it.idx+',this.checked)"></label>';
         return '<div class="card word-card" style="display:flex;gap:10px;">'+
           ck+
@@ -1512,6 +1572,7 @@ function renderResults(){
           freqLine+
           '<div style="margin-top:6px;">'+valTag+'</div>'+
           valReason+
+          ((r.alsoImgs && r.alsoImgs.length) ? alsoImgs : '')+
           '<div class="mean">'+esc(r.meaning)+'</div>'+
           '<div class="sent">📖 <span class="hl">'+sentHtml(r.sentence)+'</span></div>'+
           (reason)+
@@ -1583,9 +1644,11 @@ function removeResult(i){
 }
 
 function saveAllResults(){
-  var ok = 0;
+  var ok = 0, seen = {};
   state.results.forEach(function(r){
-    if(!r.word.trim()) return;
+    var key = (r.word||'').trim().toLowerCase();
+    if(!key || seen[key]) return;
+    seen[key] = true;
     var payload = JSON.stringify({word:r.word, phonetic:r.phonetic, pos:r.pos, meaning:r.meaning, sentence:r.sentence, source:r.source});
     var res = WordBook.saveWord(payload);
     try{ if(JSON.parse(res).ok) ok++; }catch(e){}
@@ -1594,7 +1657,7 @@ function saveAllResults(){
   flushFeedback();
   state.results = [];
   // 转入后保留失败图片：已成功的移出待识别队列，失败项保留可继续重试（只有"忽略失败"才真正移除）
-  if(recog.done){
+  if(recog.done && !recog.aborted){
     var failUrls = {};
     recog.items.forEach(function(it){ if(it.status === 'fail') failUrls[it.dataUrl] = true; });
     state.pending = state.pending.filter(function(p){ return failUrls[p.dataUrl]; });
@@ -1605,6 +1668,9 @@ function saveAllResults(){
     } else {
       toast('已存入 '+ok+' 个生词');
     }
+  } else if(recog.aborted){
+    renderPending();
+    toast('已存入 '+ok+' 个生词；未完成的图还在待识别里，可稍后重试');
   } else {
     toast('已存入 '+ok+' 个生词（识别仍在进行，成功结果会继续出现）');
   }
